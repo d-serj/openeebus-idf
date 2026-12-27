@@ -5,6 +5,7 @@
 #include "src/ship/websocket/http_server.h"
 
 #include <string.h>
+#include <unistd.h>
 
 #include "esp_http_server.h"
 #include "esp_log.h"
@@ -150,8 +151,8 @@ static void TlsClose(httpd_handle_t server, int socket_fd) {
     if (websocket != NULL) {
         WebsocketServerEsp32NotifyClose(websocket, 0);
     }
-    /* The transport-context free callback deletes esp_tls and closes the socket.
-     */
+    /* With a custom close_fn the server does not close the socket itself. */
+    close(socket_fd);
 }
 
 static const mbedtls_x509_crt *GetPeerCertificate(httpd_handle_t server, int socket_fd) {
