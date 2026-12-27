@@ -17,8 +17,7 @@
 static const char *kTag = "eebus_ws_server";
 
 typedef struct WebsocketServerEsp32 {
-    WebsocketObject obj;
-    Esp32WebsocketState state;
+    Esp32Websocket base;
     httpd_handle_t server;
     int socket_fd;
     SemaphoreHandle_t write_mutex;
@@ -28,6 +27,8 @@ typedef struct WebsocketServerCreatorEsp32 {
     WebsocketCreatorObject obj;
     httpd_handle_t server;
     int socket_fd;
+    const char *peer_ski;
+    const char *peer_fingerprint;
     WebsocketObject *created_websocket;
 } WebsocketServerCreatorEsp32;
 
@@ -49,7 +50,8 @@ static void ServerDestruct(WebsocketObject *self) {
         httpd_sess_set_ctx(websocket->server, websocket->socket_fd, NULL, NULL);
     }
 
-    if (!Esp32WebsocketStateIsClosed(&websocket->state) && (websocket->server != NULL) && (websocket->socket_fd >= 0)) {
+    if (!Esp32WebsocketStateIsClosed(&websocket->base.state) && (websocket->server != NULL)
+        && (websocket->socket_fd >= 0)) {
         httpd_ws_frame_t close_frame = {
             .final = true,
             .type = HTTPD_WS_TYPE_CLOSE,
@@ -59,18 +61,18 @@ static void ServerDestruct(WebsocketObject *self) {
         httpd_ws_send_frame_async(websocket->server, websocket->socket_fd, &close_frame);
     }
 
-    Esp32WebsocketStateMarkClosed(&websocket->state, 0);
+    Esp32WebsocketStateMarkClosed(&websocket->base.state, 0);
     websocket->socket_fd = -1;
     if (websocket->write_mutex != NULL) {
         vSemaphoreDelete(websocket->write_mutex);
         websocket->write_mutex = NULL;
     }
-    Esp32WebsocketStateDeinit(&websocket->state);
+    Esp32WebsocketStateDeinit(&websocket->base.state);
 }
 
 static int32_t ServerWrite(WebsocketObject *self, const uint8_t *msg, size_t msg_size) {
     WebsocketServerEsp32 *const websocket = WS_SERVER(self);
-    if ((msg == NULL) || (msg_size > INT32_MAX) || Esp32WebsocketStateIsClosed(&websocket->state)
+    if ((msg == NULL) || (msg_size > INT32_MAX) || Esp32WebsocketStateIsClosed(&websocket->base.state)
         || (websocket->server == NULL) || (websocket->socket_fd < 0)) {
         return 0;
     }
@@ -94,10 +96,10 @@ static int32_t ServerWrite(WebsocketObject *self, const uint8_t *msg, size_t msg
 
 static void ServerClose(WebsocketObject *self, int32_t close_code, const char *reason) {
     WebsocketServerEsp32 *const websocket = WS_SERVER(self);
-    if (Esp32WebsocketStateIsClosed(&websocket->state)) {
+    if (Esp32WebsocketStateIsClosed(&websocket->base.state)) {
         return;
     }
-    Esp32WebsocketStateMarkClosed(&websocket->state, close_code);
+    Esp32WebsocketStateMarkClosed(&websocket->base.state, close_code);
 
     if ((websocket->server == NULL) || (websocket->socket_fd < 0)) {
         return;
@@ -123,11 +125,11 @@ static void ServerClose(WebsocketObject *self, int32_t close_code, const char *r
 }
 
 static bool ServerIsClosed(const WebsocketObject *self) {
-    return Esp32WebsocketStateIsClosed(&WS_SERVER(self)->state);
+    return Esp32WebsocketStateIsClosed(&WS_SERVER(self)->base.state);
 }
 
 static int32_t ServerGetCloseError(const WebsocketObject *self) {
-    return Esp32WebsocketStateGetCloseError(&WS_SERVER(self)->state);
+    return Esp32WebsocketStateGetCloseError(&WS_SERVER(self)->base.state);
 }
 
 static void ServerScheduleWrite(WebsocketObject *self) {
@@ -148,19 +150,20 @@ bool WebsocketServerEsp32Receive(WebsocketObject *self,
                                  const uint8_t *data,
                                  size_t data_size,
                                  bool final_frame) {
-    return Esp32WebsocketStateReceive(&WS_SERVER(self)->state, opcode, data, data_size, data_size, 0, final_frame);
+    Esp32WebsocketState *const state = &WS_SERVER(self)->base.state;
+    return Esp32WebsocketStateReceive(state, opcode, data, data_size, data_size, 0, final_frame);
 }
 
 void WebsocketServerEsp32NotifyClose(WebsocketObject *self, int32_t close_code) {
     WebsocketServerEsp32 *const websocket = WS_SERVER(self);
     websocket->socket_fd = -1;
-    Esp32WebsocketStateNotifyTerminal(&websocket->state, kWebsocketCallbackTypeClose, close_code);
+    Esp32WebsocketStateNotifyTerminal(&websocket->base.state, kWebsocketCallbackTypeClose, close_code);
 }
 
 void WebsocketServerEsp32NotifyError(WebsocketObject *self, int32_t close_error) {
     WebsocketServerEsp32 *const websocket = WS_SERVER(self);
     websocket->socket_fd = -1;
-    Esp32WebsocketStateNotifyTerminal(&websocket->state, kWebsocketCallbackTypeError, close_error);
+    Esp32WebsocketStateNotifyTerminal(&websocket->base.state, kWebsocketCallbackTypeError, close_error);
 }
 
 static void CreatorDestruct(WebsocketCreatorObject *self) {
@@ -182,13 +185,15 @@ static WebsocketObject *CreatorCreateWebsocket(WebsocketCreatorObject *self, Web
     websocket->server = creator->server;
     websocket->socket_fd = creator->socket_fd;
     websocket->write_mutex = xSemaphoreCreateMutex();
-    if ((websocket->write_mutex == NULL) || !Esp32WebsocketStateInit(&websocket->state, callback, ctx)) {
+    if ((websocket->write_mutex == NULL) || !Esp32WebsocketStateInit(&websocket->base.state, callback, ctx)) {
         if (websocket->write_mutex != NULL) {
             vSemaphoreDelete(websocket->write_mutex);
         }
         EEBUS_FREE(websocket);
         return NULL;
     }
+
+    Esp32WebsocketStateSetPeerIdentity(&websocket->base.state, creator->peer_ski, creator->peer_fingerprint);
 
     creator->created_websocket = WEBSOCKET_OBJECT(websocket);
     return creator->created_websocket;
@@ -199,7 +204,10 @@ static const WebsocketCreatorInterface kCreatorMethods = {
     .create_websocket = CreatorCreateWebsocket,
 };
 
-WebsocketCreatorObject *WebsocketServerCreatorEsp32Create(httpd_handle_t server, int socket_fd) {
+WebsocketCreatorObject *WebsocketServerCreatorEsp32Create(httpd_handle_t server,
+                                                          int socket_fd,
+                                                          const char *peer_ski,
+                                                          const char *peer_fingerprint) {
     WebsocketServerCreatorEsp32 *const creator = EEBUS_MALLOC(sizeof(*creator));
     if (creator == NULL) {
         return NULL;
@@ -208,6 +216,8 @@ WebsocketCreatorObject *WebsocketServerCreatorEsp32Create(httpd_handle_t server,
     WEBSOCKET_CREATOR_INTERFACE(creator) = &kCreatorMethods;
     creator->server = server;
     creator->socket_fd = socket_fd;
+    creator->peer_ski = peer_ski;
+    creator->peer_fingerprint = peer_fingerprint;
     return WEBSOCKET_CREATOR_OBJECT(creator);
 }
 

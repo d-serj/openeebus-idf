@@ -40,7 +40,7 @@ static const char *kTag = "eebus_http_server";
 
 typedef struct HttpServerEsp32 {
     HttpServerObject obj;
-    int port;
+    uint16_t port;
     const TlsCertificateObject *tls_certificate;
     WebsocketServerCallbackType connection_callback;
     void *connection_context;
@@ -180,22 +180,24 @@ static esp_err_t HandleWebsocketHandshake(httpd_req_t *request) {
         return ESP_FAIL;
     }
 
-    WebsocketCreatorObject *const creator = WebsocketServerCreatorEsp32Create(request->handle, socket_fd);
+    const char *const peer_fingerprint = TlsCertificateCalcFingerprintSha256(certificate->raw.p, certificate->raw.len);
+    WebsocketCreatorObject *const creator
+        = WebsocketServerCreatorEsp32Create(request->handle, socket_fd, peer_ski, peer_fingerprint);
     if (creator == NULL) {
+        EEBUS_FREE((void *)peer_fingerprint);
         EEBUS_FREE((void *)peer_ski);
         return ESP_ERR_NO_MEM;
     }
 
     /* The HTTP server task serializes handshakes. Expose the fingerprint only during the callback. */
-    const char *const peer_fingerprint = TlsCertificateCalcFingerprintSha256(certificate->raw.p, certificate->raw.len);
     http_server->peer_fingerprint = peer_fingerprint;
     const int callback_result = http_server->connection_callback(kWebsocketServerEventEstablished, peer_ski, creator,
                                                                  http_server->connection_context);
     http_server->peer_fingerprint = NULL;
-    EEBUS_FREE((void *)peer_fingerprint);
 
     WebsocketObject *const websocket = WebsocketServerCreatorEsp32GetCreated(creator);
     WebsocketCreatorDelete(creator);
+    EEBUS_FREE((void *)peer_fingerprint);
     EEBUS_FREE((void *)peer_ski);
 
     if ((callback_result != 0) || (websocket == NULL)) {
@@ -292,7 +294,7 @@ static EebusError ServerStart(HttpServerObject *self) {
     };
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
-    config.server_port = (uint16_t)http_server->port;
+    config.server_port = http_server->port;
     config.ctrl_port = (uint16_t)(32768 + (http_server->port % 32767));
     config.max_open_sockets = 4;
     config.stack_size = 8192;
@@ -341,9 +343,22 @@ static void ServerDestruct(HttpServerObject *self) {
     ServerStop(self);
 }
 
-static const char *ServerGetPeerFingerprint(const HttpServerObject *self) {
-    const HttpServerEsp32 *const http_server = (const HttpServerEsp32 *)self;
-    return http_server->peer_fingerprint;
+static bool ServerGetPeerFingerprint(const HttpServerObject *self, const char *ski, char *buf, size_t buf_size) {
+    /* Handshakes are serialized, so the published fingerprint always belongs to the peer being decided on. */
+    (void)ski;
+
+    const char *const fingerprint = ((const HttpServerEsp32 *)self)->peer_fingerprint;
+    if ((fingerprint == NULL) || (buf == NULL)) {
+        return false;
+    }
+
+    const size_t length = strlen(fingerprint);
+    if (length >= buf_size) {
+        return false;
+    }
+
+    memcpy(buf, fingerprint, length + 1);
+    return true;
 }
 
 static const HttpServerInterface kServerMethods = {
@@ -353,11 +368,11 @@ static const HttpServerInterface kServerMethods = {
     .get_peer_fingerprint = ServerGetPeerFingerprint,
 };
 
-HttpServerObject *HttpServerCreate(int port,
+HttpServerObject *HttpServerCreate(uint16_t port,
                                    const TlsCertificateObject *tls_cert,
                                    WebsocketServerCallbackType connection_callback,
                                    void *connection_context) {
-    if ((port <= 0) || (port > UINT16_MAX) || (tls_cert == NULL)) {
+    if ((port == 0) || (tls_cert == NULL)) {
         return NULL;
     }
 

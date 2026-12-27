@@ -1,20 +1,15 @@
 set(EEBUS_DIR ${CMAKE_CURRENT_LIST_DIR}/openeebus)
 
+# FREERTOS is both a variable and the name of the default mDNS backend that
+# sources.cmake compares against. ESP-IDF's requirements scan runs this file in
+# script mode, where the OLD policy would dereference the quoted name.
+cmake_policy(SET CMP0054 NEW)
 set(FREERTOS ON)
 include(${EEBUS_DIR}/sources.cmake)
 
 # OpenEEBUS' default transport is libwebsockets. Keep the upstream submodule
 # untouched and replace only those sources at the ESP-IDF component boundary.
-list(REMOVE_ITEM SOURCES
-    src/common/debug.c
-    src/ship/websocket/websocket.c
-    src/ship/websocket/websocket_client_creator.c
-    src/ship/websocket/websocket_server_creator.c
-    src/ship/websocket/websocket_client.c
-    src/ship/websocket/websocket_server.c
-    src/ship/websocket/http_server.c
-    src/ship/websocket/websocket_debug.c
-)
+list(REMOVE_ITEM SOURCES src/common/debug.c ${EEBUS_WEBSOCKET_SOURCES})
 
 list(APPEND SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/port/esp32/oe_debug_esp32.c

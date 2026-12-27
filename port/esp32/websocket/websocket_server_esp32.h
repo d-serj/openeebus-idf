@@ -17,7 +17,20 @@
 extern "C" {
 #endif
 
-WebsocketCreatorObject *WebsocketServerCreatorEsp32Create(httpd_handle_t server, int socket_fd);
+/**
+ * @brief Create the creator of the connection for one completed WebSocket handshake.
+ *
+ * @param server HTTP server that owns the session.
+ * @param socket_fd Socket of the session.
+ * @param peer_ski SKI of the peer certificate. Borrowed until the creator is deleted.
+ * @param peer_fingerprint SHA-256 fingerprint of the peer certificate, or NULL if unknown. Borrowed until the creator
+ *                         is deleted.
+ * @return Creator to be deleted with WebsocketCreatorDelete(), or NULL if the allocation failed.
+ */
+WebsocketCreatorObject *WebsocketServerCreatorEsp32Create(httpd_handle_t server,
+                                                          int socket_fd,
+                                                          const char *peer_ski,
+                                                          const char *peer_fingerprint);
 WebsocketObject *WebsocketServerCreatorEsp32GetCreated(WebsocketCreatorObject *creator);
 
 bool WebsocketServerEsp32Receive(WebsocketObject *websocket,

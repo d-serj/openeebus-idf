@@ -11,7 +11,10 @@
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "src/ship/api/http_server_interface.h"
+#include "src/ship/api/tls_certificate_interface.h"
 #include "src/ship/api/websocket_interface.h"
+#include "src/ship/websocket/websocket.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -40,10 +43,31 @@ typedef struct Esp32WebsocketState {
     size_t frame_received;
     uint8_t frame_opcode;
     bool message_active;
+
+    WebsocketPeerIdentity peer_identity;
+    char peer_ski[SKI_SIZE + 1];
+    char peer_fingerprint[HTTP_SERVER_PEER_FINGERPRINT_SIZE];
 } Esp32WebsocketState;
+
+/** Common base of the client and server connections. It must be their first member. */
+typedef struct Esp32Websocket {
+    WebsocketObject obj;
+    Esp32WebsocketState state;
+} Esp32Websocket;
 
 bool Esp32WebsocketStateInit(Esp32WebsocketState *state, WebsocketCallback callback, void *callback_ctx);
 void Esp32WebsocketStateDeinit(Esp32WebsocketState *state);
+
+/**
+ * @brief Store a copy of the TLS peer identity returned by WebsocketGetStoredPeerIdentity().
+ *
+ * Readers do not take the state mutex, so call this once, before the connection carries any data.
+ *
+ * @param state Initialized connection state.
+ * @param ski Peer SKI as hexadecimal digits, or NULL if unknown.
+ * @param fingerprint Peer certificate SHA-256 fingerprint as hexadecimal digits, or NULL if unknown.
+ */
+void Esp32WebsocketStateSetPeerIdentity(Esp32WebsocketState *state, const char *ski, const char *fingerprint);
 
 bool Esp32WebsocketStateIsClosed(const Esp32WebsocketState *state);
 int32_t Esp32WebsocketStateGetCloseError(const Esp32WebsocketState *state);

@@ -34,6 +34,35 @@ void Esp32WebsocketStateDeinit(Esp32WebsocketState *state) {
     }
 }
 
+static const char *StoreString(char *buffer, size_t buffer_size, const char *value) {
+    if (value == NULL) {
+        return NULL;
+    }
+
+    const size_t length = strlen(value);
+    if (length >= buffer_size) {
+        return NULL;
+    }
+
+    memcpy(buffer, value, length + 1);
+    return buffer;
+}
+
+void Esp32WebsocketStateSetPeerIdentity(Esp32WebsocketState *state, const char *ski, const char *fingerprint) {
+    state->peer_identity.ski = StoreString(state->peer_ski, sizeof(state->peer_ski), ski);
+    state->peer_identity.fingerprint
+        = StoreString(state->peer_fingerprint, sizeof(state->peer_fingerprint), fingerprint);
+}
+
+const WebsocketPeerIdentity *WebsocketGetStoredPeerIdentity(const WebsocketObject *self) {
+    if (self == NULL) {
+        return NULL;
+    }
+
+    const Esp32Websocket *const websocket = (const Esp32Websocket *)self;
+    return &websocket->state.peer_identity;
+}
+
 bool Esp32WebsocketStateIsClosed(const Esp32WebsocketState *state) {
     Esp32WebsocketState *mutable_state = (Esp32WebsocketState *)state;
     if (mutable_state->mutex == NULL) {

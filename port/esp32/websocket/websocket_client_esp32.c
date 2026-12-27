@@ -53,11 +53,11 @@ typedef struct Esp32PinnedTlsTransport {
     size_t private_key_size;
     char *remote_ski;
     char *remote_fingerprint;
+    Esp32WebsocketState *state; /* Borrowed from the connection, which outlives its transport. */
 } Esp32PinnedTlsTransport;
 
 typedef struct WebsocketClientEsp32 {
-    WebsocketObject obj;
-    Esp32WebsocketState state;
+    Esp32Websocket base;
     esp_websocket_client_handle_t client;
     esp_transport_handle_t websocket_transport;
     esp_transport_handle_t tls_transport;
@@ -193,32 +193,28 @@ static int PinnedTlsConnect(esp_transport_handle_t transport, const char *host, 
     }
 
     const char *const actual_ski = TlsCertificateCalcPublicKeySki(peer_certificate->raw.p, peer_certificate->raw.len);
+    const char *const actual_fingerprint
+        = TlsCertificateCalcFingerprintSha256(peer_certificate->raw.p, peer_certificate->raw.len);
+
     const bool ski_matches = StringEqualsIgnoreCase(actual_ski, context->remote_ski);
+    const bool fingerprint_matches = (context->remote_fingerprint == NULL)
+                                     || StringEqualsIgnoreCase(actual_fingerprint, context->remote_fingerprint);
     if (!ski_matches) {
         ESP_LOGE(kTag, "server certificate SKI does not match the trusted SKI");
+    } else if (!fingerprint_matches) {
+        ESP_LOGE(kTag, "server certificate fingerprint does not match the trusted fingerprint");
+    } else {
+        Esp32WebsocketStateSetPeerIdentity(context->state, actual_ski, actual_fingerprint);
     }
+
     EEBUS_FREE((void *)actual_ski);
-    if (!ski_matches) {
+    EEBUS_FREE((void *)actual_fingerprint);
+
+    if (!ski_matches || !fingerprint_matches) {
         esp_tls_conn_destroy(context->tls);
         context->tls = NULL;
         context->socket_fd = -1;
         return -1;
-    }
-
-    if (context->remote_fingerprint != NULL) {
-        const char *const actual_fingerprint
-            = TlsCertificateCalcFingerprintSha256(peer_certificate->raw.p, peer_certificate->raw.len);
-        const bool fingerprint_matches = StringEqualsIgnoreCase(actual_fingerprint, context->remote_fingerprint);
-        if (!fingerprint_matches) {
-            ESP_LOGE(kTag, "server certificate fingerprint does not match the trusted fingerprint");
-        }
-        EEBUS_FREE((void *)actual_fingerprint);
-        if (!fingerprint_matches) {
-            esp_tls_conn_destroy(context->tls);
-            context->tls = NULL;
-            context->socket_fd = -1;
-            return -1;
-        }
     }
 
     return 0;
@@ -302,7 +298,8 @@ static int PinnedTlsDestroy(esp_transport_handle_t transport) {
     return 0;
 }
 
-static esp_transport_handle_t CreatePinnedTlsTransport(const WebsocketClientCreatorEsp32 *creator) {
+static esp_transport_handle_t CreatePinnedTlsTransport(const WebsocketClientCreatorEsp32 *creator,
+                                                       Esp32WebsocketState *state) {
     esp_transport_handle_t transport = esp_transport_init();
     if (transport == NULL) {
         return NULL;
@@ -316,6 +313,7 @@ static esp_transport_handle_t CreatePinnedTlsTransport(const WebsocketClientCrea
 
     memset(context, 0, sizeof(*context));
     context->socket_fd = -1;
+    context->state = state;
     context->certificate = CopyBytes(creator->certificate, creator->certificate_size);
     context->certificate_size = creator->certificate_size;
     context->private_key = CopyBytes(creator->private_key, creator->private_key_size);
@@ -368,7 +366,7 @@ static void ClientEventHandler(void *arg, esp_event_base_t base, int32_t event_i
             if ((data == NULL) || (data->data_len < 0) || (data->payload_len < 0) || (data->payload_offset < 0)) {
                 ESP_LOGE(kTag, "invalid WebSocket event lengths");
                 xEventGroupSetBits(websocket->events, kTerminalBit);
-                Esp32WebsocketStateNotifyTerminal(&websocket->state, kWebsocketCallbackTypeError, -1);
+                Esp32WebsocketStateNotifyTerminal(&websocket->base.state, kWebsocketCallbackTypeError, -1);
                 break;
             }
             if (data->op_code == WS_TRANSPORT_OPCODES_CLOSE) {
@@ -379,12 +377,12 @@ static void ClientEventHandler(void *arg, esp_event_base_t base, int32_t event_i
                     close_code = ntohs(network_code);
                 }
                 xEventGroupSetBits(websocket->events, kTerminalBit);
-                Esp32WebsocketStateNotifyTerminal(&websocket->state, kWebsocketCallbackTypeClose, close_code);
+                Esp32WebsocketStateNotifyTerminal(&websocket->base.state, kWebsocketCallbackTypeClose, close_code);
             } else if ((data->op_code == WS_TRANSPORT_OPCODES_PING)
                        || (data->op_code == WS_TRANSPORT_OPCODES_PONG)) {
                 // esp_websocket_client handles PING and PONG after dispatching their data events.
                 break;
-            } else if (!Esp32WebsocketStateReceive(&websocket->state,
+            } else if (!Esp32WebsocketStateReceive(&websocket->base.state,
                                                    data->op_code,
                                                    (const uint8_t *)data->data_ptr,
                                                    (size_t)data->data_len,
@@ -393,19 +391,19 @@ static void ClientEventHandler(void *arg, esp_event_base_t base, int32_t event_i
                                                    data->fin)) {
                 ESP_LOGE(kTag, "invalid or over-sized WebSocket message");
                 xEventGroupSetBits(websocket->events, kTerminalBit);
-                Esp32WebsocketStateNotifyTerminal(&websocket->state, kWebsocketCallbackTypeError, -1);
+                Esp32WebsocketStateNotifyTerminal(&websocket->base.state, kWebsocketCallbackTypeError, -1);
             }
             break;
 
         case WEBSOCKET_EVENT_ERROR:
             xEventGroupSetBits(websocket->events, kTerminalBit);
-            Esp32WebsocketStateNotifyTerminal(&websocket->state, kWebsocketCallbackTypeError, -1);
+            Esp32WebsocketStateNotifyTerminal(&websocket->base.state, kWebsocketCallbackTypeError, -1);
             break;
 
         case WEBSOCKET_EVENT_CLOSED:
         case WEBSOCKET_EVENT_DISCONNECTED:
             xEventGroupSetBits(websocket->events, kTerminalBit);
-            Esp32WebsocketStateNotifyTerminal(&websocket->state, kWebsocketCallbackTypeClose, 0);
+            Esp32WebsocketStateNotifyTerminal(&websocket->base.state, kWebsocketCallbackTypeClose, 0);
             break;
 
         default:
@@ -435,12 +433,12 @@ static void ClientDestruct(WebsocketObject *self) {
         vEventGroupDelete(websocket->events);
         websocket->events = NULL;
     }
-    Esp32WebsocketStateDeinit(&websocket->state);
+    Esp32WebsocketStateDeinit(&websocket->base.state);
 }
 
 static int32_t ClientWrite(WebsocketObject *self, const uint8_t *msg, size_t msg_size) {
     WebsocketClientEsp32 *const websocket = WS_CLIENT(self);
-    if ((msg == NULL) || (msg_size > INT_MAX) || Esp32WebsocketStateIsClosed(&websocket->state)) {
+    if ((msg == NULL) || (msg_size > INT_MAX) || Esp32WebsocketStateIsClosed(&websocket->base.state)) {
         return 0;
     }
 
@@ -460,7 +458,7 @@ static int32_t ClientWrite(WebsocketObject *self, const uint8_t *msg, size_t msg
 
 static void ClientClose(WebsocketObject *self, int32_t close_code, const char *reason) {
     WebsocketClientEsp32 *const websocket = WS_CLIENT(self);
-    Esp32WebsocketStateMarkClosed(&websocket->state, close_code);
+    Esp32WebsocketStateMarkClosed(&websocket->base.state, close_code);
     xEventGroupSetBits(websocket->events, kTerminalBit);
 
     if ((websocket->client == NULL) || !esp_websocket_client_is_connected(websocket->client)) {
@@ -477,11 +475,11 @@ static void ClientClose(WebsocketObject *self, int32_t close_code, const char *r
 }
 
 static bool ClientIsClosed(const WebsocketObject *self) {
-    return Esp32WebsocketStateIsClosed(&WS_CLIENT(self)->state);
+    return Esp32WebsocketStateIsClosed(&WS_CLIENT(self)->base.state);
 }
 
 static int32_t ClientGetCloseError(const WebsocketObject *self) {
-    return Esp32WebsocketStateGetCloseError(&WS_CLIENT(self)->state);
+    return Esp32WebsocketStateGetCloseError(&WS_CLIENT(self)->base.state);
 }
 
 static void ClientScheduleWrite(WebsocketObject *self) {
@@ -512,13 +510,13 @@ static WebsocketObject *CreatorCreateWebsocket(WebsocketCreatorObject *self, Web
     memset(websocket, 0, sizeof(*websocket));
     WEBSOCKET_INTERFACE(websocket) = &kClientMethods;
 
-    if (!Esp32WebsocketStateInit(&websocket->state, callback, ctx)) {
+    if (!Esp32WebsocketStateInit(&websocket->base.state, callback, ctx)) {
         EEBUS_FREE(websocket);
         return NULL;
     }
     websocket->write_mutex = xSemaphoreCreateMutex();
     websocket->events = xEventGroupCreate();
-    websocket->tls_transport = CreatePinnedTlsTransport(creator);
+    websocket->tls_transport = CreatePinnedTlsTransport(creator, &websocket->base.state);
     if (websocket->tls_transport != NULL) {
         websocket->websocket_transport = esp_transport_ws_init(websocket->tls_transport);
     }
