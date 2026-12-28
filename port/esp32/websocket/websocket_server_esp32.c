@@ -39,6 +39,26 @@ static void NoopFree(void *ctx) {
     (void)ctx;
 }
 
+/* The HTTP server frees the TLS session once the socket is detached, so a frame may only be sent while attached. */
+static esp_err_t SendFrame(WebsocketServerEsp32 *websocket, httpd_ws_frame_t *frame) {
+    esp_err_t result = ESP_ERR_INVALID_STATE;
+
+    xSemaphoreTake(websocket->write_mutex, portMAX_DELAY);
+    if ((websocket->server != NULL) && (websocket->socket_fd >= 0)) {
+        result = httpd_ws_send_frame_async(websocket->server, websocket->socket_fd, frame);
+    }
+    xSemaphoreGive(websocket->write_mutex);
+
+    return result;
+}
+
+/* Waits for a write in progress, which fails or times out once the peer is gone. */
+static void DetachSocket(WebsocketServerEsp32 *websocket) {
+    xSemaphoreTake(websocket->write_mutex, portMAX_DELAY);
+    websocket->socket_fd = -1;
+    xSemaphoreGive(websocket->write_mutex);
+}
+
 static void ServerDestruct(WebsocketObject *self) {
     WebsocketServerEsp32 *const websocket = WS_SERVER(self);
 
@@ -50,15 +70,14 @@ static void ServerDestruct(WebsocketObject *self) {
         httpd_sess_set_ctx(websocket->server, websocket->socket_fd, NULL, NULL);
     }
 
-    if (!Esp32WebsocketStateIsClosed(&websocket->base.state) && (websocket->server != NULL)
-        && (websocket->socket_fd >= 0)) {
+    if (!Esp32WebsocketStateIsClosed(&websocket->base.state)) {
         httpd_ws_frame_t close_frame = {
             .final = true,
             .type = HTTPD_WS_TYPE_CLOSE,
             .payload = NULL,
             .len = 0,
         };
-        httpd_ws_send_frame_async(websocket->server, websocket->socket_fd, &close_frame);
+        SendFrame(websocket, &close_frame);
     }
 
     Esp32WebsocketStateMarkClosed(&websocket->base.state, 0);
@@ -72,8 +91,7 @@ static void ServerDestruct(WebsocketObject *self) {
 
 static int32_t ServerWrite(WebsocketObject *self, const uint8_t *msg, size_t msg_size) {
     WebsocketServerEsp32 *const websocket = WS_SERVER(self);
-    if ((msg == NULL) || (msg_size > INT32_MAX) || Esp32WebsocketStateIsClosed(&websocket->base.state)
-        || (websocket->server == NULL) || (websocket->socket_fd < 0)) {
+    if ((msg == NULL) || (msg_size > INT32_MAX) || Esp32WebsocketStateIsClosed(&websocket->base.state)) {
         return 0;
     }
 
@@ -84,13 +102,13 @@ static int32_t ServerWrite(WebsocketObject *self, const uint8_t *msg, size_t msg
         .payload = (uint8_t *)msg,
         .len = msg_size,
     };
-    xSemaphoreTake(websocket->write_mutex, portMAX_DELAY);
-    const esp_err_t result = httpd_ws_send_frame_async(websocket->server, websocket->socket_fd, &frame);
-    xSemaphoreGive(websocket->write_mutex);
+
+    const esp_err_t result = SendFrame(websocket, &frame);
     if (result != ESP_OK) {
         ESP_LOGE(kTag, "sending WebSocket frame failed: %s", esp_err_to_name(result));
         return 0;
     }
+
     return (int32_t)msg_size;
 }
 
@@ -100,10 +118,6 @@ static void ServerClose(WebsocketObject *self, int32_t close_code, const char *r
         return;
     }
     Esp32WebsocketStateMarkClosed(&websocket->base.state, close_code);
-
-    if ((websocket->server == NULL) || (websocket->socket_fd < 0)) {
-        return;
-    }
 
     const char *const close_reason = (reason != NULL) ? reason : "";
     const size_t reason_size = strlen(close_reason);
@@ -119,9 +133,7 @@ static void ServerClose(WebsocketObject *self, int32_t close_code, const char *r
         .len = sizeof(network_code) + safe_reason_size,
     };
 
-    xSemaphoreTake(websocket->write_mutex, portMAX_DELAY);
-    httpd_ws_send_frame_async(websocket->server, websocket->socket_fd, &frame);
-    xSemaphoreGive(websocket->write_mutex);
+    SendFrame(websocket, &frame);
 }
 
 static bool ServerIsClosed(const WebsocketObject *self) {
@@ -156,13 +168,13 @@ bool WebsocketServerEsp32Receive(WebsocketObject *self,
 
 void WebsocketServerEsp32NotifyClose(WebsocketObject *self, int32_t close_code) {
     WebsocketServerEsp32 *const websocket = WS_SERVER(self);
-    websocket->socket_fd = -1;
+    DetachSocket(websocket);
     Esp32WebsocketStateNotifyTerminal(&websocket->base.state, kWebsocketCallbackTypeClose, close_code);
 }
 
 void WebsocketServerEsp32NotifyError(WebsocketObject *self, int32_t close_error) {
     WebsocketServerEsp32 *const websocket = WS_SERVER(self);
-    websocket->socket_fd = -1;
+    DetachSocket(websocket);
     Esp32WebsocketStateNotifyTerminal(&websocket->base.state, kWebsocketCallbackTypeError, close_error);
 }
 
